@@ -1,0 +1,753 @@
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib.ticker as mticker
+import warnings
+from scipy.optimize import minimize, differential_evolution
+from sklearn.metrics import r2_score
+import statsmodels.api as sm
+
+warnings.filterwarnings('ignore')
+np.random.seed(42)
+
+plt.rcParams.update({
+    'figure.dpi': 110,
+    'axes.titlesize': 13,
+    'axes.labelsize': 11,
+    'legend.fontsize': 10,
+    'font.family': 'sans-serif'
+})
+
+print("[System] All libraries loaded successfully.")
+
+
+MATURITY_MAP = {
+    'ZC025YR': 0.25,
+    'ZC050YR': 0.50,
+    'ZC075YR': 0.75,
+    'ZC100YR': 1.00,
+    'ZC200YR': 2.00,
+    'ZC500YR': 5.00,
+    'ZC1000YR': 10.00,
+    'ZC2000YR': 20.00,
+    'ZC3000YR': 30.00
+}
+
+class YieldCurvePreprocessor:
+
+
+
+### class = tray of eggs,   self = one egg from tray.
+
+  def __init__(self, maturity_map: dict):
+    self.maturity_map = maturity_map
+
+  def load(self, filepath: str)  -> pd.DataFrame:
+    df = pd.read_csv(filepath)
+    df.columns = df.columns.str.strip() ### Removes the spaces from before the columns and after the columns.
+
+    df['Date'] = pd.to_datetime(df['Date'], errors = 'coerce') ###  while converting text to date if any value found which is not a text then through nat(not a time), without any error.
+
+    df = df.dropna(subset= ['Date']).set_index('Date').sort_index()
+
+  ### Rename tickers
+    rename_map = {c: self.maturity_map[c]
+                for c in df.columns if c in self.maturity_map}
+    df = df.rename(columns = rename_map)  ### rename do "1y" = 1.
+
+
+  ### Coerce all values to numeric
+    df = df.apply(pd.to_numeric, errors = 'coerce')
+    return df
+
+  def clean(self, df: pd.DataFrame,   ### data in dataframe format
+            window: int = 21,     ### 21 trading days = one month
+            sigma_bound: float = 5.0,  ### sigma = 5%
+            positivity_floor: float = 1e-4)  -> pd.DataFrame:   ### yield rate very lowest it's ok
+      df = df.interpolate(method='time').bfill().ffill()  ### filling missing value linearly
+          ### method = time ---- if any gap in date due to weekend , next date consider as next date
+          ### interpolate means linearlly filling missing value that if sudden jump in next missing value , interpolate gives efficient numbers to fill that missing value.
+
+    ### Rolling median and std
+      roll_med = df.rolling(window, center= True, min_periods = 1).median()
+    ### if center = False[it is just looked to backword],  center=True[calculating median or std looking forward and backword both value.
+    ### Min_periods = 1 ,   calculate the meadian or std even if one value in the data.
+      roll_std = df.rolling(window, center=True, min_periods=1).std()
+      roll_std = roll_std.bfill().ffill().clip(lower=1e-8)
+    ### "replace anything smaller than 1e-8 with 1e-8", so the standard deviation is never zero and the division never breaks.
+
+
+      upper = roll_med + sigma_bound  * roll_std
+      lower = roll_med - sigma_bound * roll_std
+      df = df.clip(lower=lower, upper=upper, axis=1)
+
+      df = df.clip(lower=positivity_floor)
+      return df
+
+
+preprocessor = YieldCurvePreprocessor(MATURITY_MAP)
+
+url_train = 'https://raw.githubusercontent.com/devkarx/Yield-Curve-Data/refs/heads/main/train_data.csv'
+url_test = 'https://raw.githubusercontent.com/devkarx/Yield-Curve-Data/refs/heads/main/test_data.csv'
+url_3m =   'https://raw.githubusercontent.com/devkarx/Yield-Curve-Data/refs/heads/main/test_data_3M.csv'
+
+
+train_data = preprocessor.clean(preprocessor.load(url_train))
+test_data = preprocessor.clean(preprocessor.load(url_test))
+test_3m_data = preprocessor.clean(preprocessor.load(url_3m))
+
+
+common_idx = test_data.index.intersection(test_3m_data.index)
+test_data = test_data.loc[common_idx]
+test_3m_data = test_3m_data.loc[common_idx]
+
+
+### Summary
+
+print('=' * 65)
+print("   DATA ENGINEERING PIPRLINE - EXECUTION SUMMARY   ")
+print("=" * 65)
+fmt = "   {:<10s}: {:>4d} obs x {:>2d} maturities | {} --> {}"
+### fmt = format
+print(fmt.format("Train", train_data.shape[0], train_data.shape[1],
+                 train_data.index[0].date(), train_data.index[-1].date()))
+
+print(fmt.format("Test", test_data.shape[0], test_data.shape[1],
+                 test_data.index[0].date(), test_data.index[-1].date()))
+print(fmt.format("Test 3M", test_3m_data.shape[0], test_3m_data.shape[1],
+                 test_3m_data.index[0].date(), test_3m_data.index[-1].date()))
+
+
+print(f" \n Train maturities (tau): {sorted(train_data.columns.tolist())}")
+print(f"  Test  maturities (τ): {sorted(test_data.columns.tolist())}")
+
+print(f"\n  Missing values  → Train: {train_data.isna().sum().sum()}, "
+      f"Test: {test_data.isna().sum().sum()}")
+###sum()` → Counts missing values in each column.
+###.sum()` → Counts total missing values in the entire DataFrame.
+print(f"  Negative values → Train: {(train_data < 0).sum().sum()}, "
+      f"Test: {(test_data < 0).sum().sum()}")
+print("=" * 65)
+
+
+
+### Phase A --   Diagnostic Visualization    
+
+fig, axes = plt.subplots(1, 2, figsize=(16,5))
+
+###  Left Training data
+
+for tau in [0.25, 1.0, 5.0, 10.0, 30.0]:
+  if tau in train_data.columns:
+    axes[0].plot(train_data.index, train_data[tau] * 100,
+                 label=f'{tau}Y', alpha= 0.85, linewidth=1.2)
+
+axes[0].set_title('Training Set - Yield Curve Dynamics', fontweight = 'bold')
+axes[0].set_xlabel('Date')
+axes[0].set_ylabel('Yield (%)')
+axes[0].legend(loc='best', framealpha=0.9, fontsize=9)
+axes[0].grid(True,alpha=0.3)
+
+
+### Right: Test Data
+
+
+for tau in sorted(test_data.columns):
+  if tau > 0.25:
+    axes[1].plot(test_data.index, test_data[tau] * 100,
+                 label=f'{tau}Y',alpha=0.85, linewidth=1.2)
+axes[1].plot(test_3m_data.index, test_3m_data[0.25] * 100,
+             label='0.25Y (3M Proxy)', color = 'black',
+             linewidth=1.8, linestyle='--')
+
+axes[1].set_title('Test Set — Out-of-Sample Period', fontweight='bold')
+axes[1].set_xlabel('Date')
+axes[1].set_ylabel('Yield (%)')
+axes[1].legend(loc='best', framealpha=0.9, fontsize=9)
+axes[1].grid(True, alpha=0.3)
+
+plt.tight_layout()
+plt.show()
+
+
+### CIR OLS Calibration
+
+class CIRModel:
+  def __inti__(self):
+    self.kappa: float = None
+    self.theta: float = None
+    self.sigma: float = None
+
+  def calibrate_ols(self, short_rates: np.ndarray,
+                    dt: float = 1.0 / 252) -> dict:
+
+      r_t = np.clip(short_rates[:-1], 1e-6, None)
+      r_next = short_rates[1: ]
+      dr = r_next - r_t
+
+
+      ### Construct the OLS design matrix(no intercept)
+      Y = dr / np.sqrt(r_t)
+      X1 = dt / np.sqrt(r_t)          ### this is calculating k*theta
+      X2 = np.sqrt(r_t) * dt          ###  -k
+      X = np.column_stack([X1, X2])
+
+
+      ###  k(theta - r(t))
+      ###  k*theta -k[r(t)]      (1) --  X1 ,    (2) -- X2
+
+      model  = sm.OLS(Y, X).fit()
+      b1, b2 = model.params
+
+      ### X1 is designed to estimate the coefficient  k*theta
+      ### X2 is designed to estimate the coefficient  (k)
+      ### b1 estimates (k*theta)
+      ### b2 estimates   k
+
+      self.kappa = -b2
+      self.theta = (b1 / self.kappa) if abs(self.kappa) > 1e-10 else nan
+      self.sigma = np.sqrt(np.var(model.resid) / dt)
+
+      feller_lhs  = 2 * self.kappa * self.theta
+      return {
+          'kappa': self.kappa,
+          'theta': self.theta,
+          'sigma': self.sigma,
+          'feller_2kt': feller_lhs,
+          'sigma_sq': self.sigma ** 2,
+          'feller_satisfied': (feller_lhs > self.sigma ** 2)
+                               if not np.isnan(self.theta) else False,
+          'ols_r_squared': model.rsquared
+      }
+
+
+### Execution
+
+cir_ols = CIRModel()
+r_train = train_data[0.25].values
+ols_results = cir_ols.calibrate_ols(r_train)
+
+
+print("=" * 58)
+print( " PHASE B - CIR CALIBRATION (Euler-Maruyama)")
+print("=" * 58)
+
+for k, v in ols_results.items():
+  if isinstance(v, float):
+    print(f"   {k:<22s} : {v:>14.6f}")
+  else:
+    print(f"   {k:<22s} : {v}")
+
+print("=" * 58)
+
+
+### Monte Carlo Simulation With CIR Path 
+
+def simulate_cir_paths(r0, kappa, theta, sigma,
+                       T=2.0, dt=1/252, n_paths=500, seed=42):
+
+  np.random.seed(seed)
+  n_steps = int(T / dt)
+  paths = np.zeros((n_paths, n_steps + 1))
+  paths[:, 0] = r0
+  sqrt_dt = np.sqrt(dt)  ### Parameter of formula
+
+  for t in range(n_steps):
+    r_pos = np.maximum(paths[:, t], 0.0)
+    dw = np.random.randn(n_paths) * sqrt_dt   ### randn = random number,  this is also follows mean = 0, std = 1.
+    paths[:, t + 1] = (paths[:, t]
+                       + kappa * (theta - r_pos) * dt
+                       + sigma * np.sqrt(r_pos) * dw)
+    paths[:, t + 1] = np.maximum(paths[:, t + 1], 0.0)
+  return paths
+
+### Use |k| and |theta| for visualization (OLS may yield negative values)
+
+k_mc = abs(cir_ols.kappa) if cir_ols.kappa else 0.5   ### when kappa's values 0 or not defined probably goes to 0.5
+t_mc = abs(cir_ols.theta) if cir_ols.theta else 0.03
+s_mc = cir_ols.sigma if cir_ols.sigma else 0.05
+
+
+mc_paths = simulate_cir_paths(r_train[-1], k_mc, t_mc, s_mc,
+                              T = 2.0, dt = 1/252, n_paths = 500)
+
+### Visualization
+
+fig, ax  = plt.subplots(figsize=(12,5))
+time_grid = np.linspace(0, 2, mc_paths.shape[1])
+
+for i in range(min(150, mc_paths.shape[0])):
+  ax.plot(time_grid, mc_paths[i] * 100,
+          alpha = 0.04, color= 'steelblue', linewidth=0.5)
+
+mean_path = mc_paths.mean(axis=0)
+q05 = np.percentile(mc_paths, 5, axis=0)
+q95 = np.percentile(mc_paths, 95, axis=0)
+
+ax.plot(time_grid, mean_path * 100,
+        color='#1a3a5c', linewidth=2.2, label='Mean Path', zorder=5)
+
+ax.fill_between(time_grid, q05 * 100, q95 * 100,
+                alpha=0.18, color ='steelblue', label='90% confidence Band', zorder=4)
+
+ax.axhline(t_mc * 100, color='crimson', linestyle='--', linewidth=1,
+           alpha=0.7, label = f'long-run mean theta = {t_mc*100:.2f} %')
+
+
+ax.set_title('Monte Carlo Simulation — CIR Short-Rate Paths (2-Year Horizon)',
+             fontweight='bold', fontsize=13)
+ax.set_xlabel('Time (Years)')
+ax.set_ylabel('Short Rate (%)')
+ax.legend(fontsize=10, loc='best')
+ax.grid(True, alpha=0.3)
+plt.tight_layout()
+plt.show()
+
+
+
+'''### **Limitations of the OLS Estimator (Simple English)**
+
+When we use OLS to estimate CIR model parameters from historical interest rate data, we sometimes get a **negative κ (kappa)** and an unrealistic θ (theta).
+
+**Why does this happen?**
+
+- Historical interest rates are highly persistent, meaning they change very slowly.
+- Daily interest rate movements are often driven more by random noise than by mean reversion.
+- OLS struggles to identify the correct κ when daily changes are very small.
+- As a result, OLS may produce negative or unrealistic parameter values.
+
+**Why is this a problem in production?**
+
+- A negative κ means the interest rate moves away from its long-term average instead of returning towards it.
+- This creates an unstable CIR model.
+- It violates the basic assumption of mean reversion.
+
+**Resolution → Phase C: Cross-Sectional Calibration**
+
+Instead of using historical interest rate movements, we will use the **current yield curve across different maturities** (3 months, 1 year, 5 years, 10 years, etc.).
+
+- We calibrate CIR parameters using market interest rates across different maturities.
+- We use the CIR model's theoretical yield curve formula.
+- This approach helps us find more realistic and stable parameter values. '''
+
+
+''' # **Phase C — Cross-Sectional Calibration & Yield Curve Reconstruction**
+
+**Main objective:** In this phase, we use actual market interest rates across different maturities to find the best CIR model parameters (\\(\kappa,\theta,\sigma\\)) and reconstruct the yield curve.
+
+## **1. Affine Term-Structure Representation**
+
+The CIR model can calculate theoretical bond yields for different maturities using three parameters: \\(\kappa\\), \\(\theta\\), and \\(\sigma\\).
+
+The formula is:
+
+\\[ R(t,\tau)=-\frac{\ln A(\tau)}{\tau} +\frac{B(\tau)}{\tau}r_t \\]
+
+In simple words:
+
+- \\(R(t,\tau)\\): Theoretical yield for a particular maturity.
+- \\(t\\): Current time.
+- \\(\tau\\): Time remaining until maturity.
+- \\(r_t\\): Current short-term interest rate.
+- \\(A(\tau)\\) and \\(B(\tau)\\): Mathematical functions calculated using CIR parameters.
+
+**What does Affine mean?**
+
+It means the model calculates bond yields using a mathematical relationship that is linear in the current short-term interest rate.
+
+### **Understanding the supporting formulas**
+
+**1. Formula for h**
+
+ h=sqrt{kappa^2+2*sigma^2}
+
+- \\(h\\) is an intermediate mathematical value.
+- It depends on kappa and sigma.
+- It is used to calculate \\(A(\tau)\\) and \\(B(\tau)\\).
+
+**2. Formula for B(τ)**
+
+- It calculates how the current short-term interest rate affects the theoretical bond yield.
+- It changes according to the bond's maturity.
+- It depends on kappa, sigma and maturity.
+
+**3. Formula for ln A(τ)**
+
+- It is another mathematical component used to calculate the theoretical bond yield.
+- It depends on kappa, theta, sigma and maturity.
+
+**Why do we calculate ln A instead of A?**
+
+- Directly calculating A for large maturities can create very large numbers.
+- This may cause floating-point overflow in Python.
+- Calculating ln A directly helps avoid this problem.
+
+## **2. Optimisation Strategy**
+
+**Objective:** Find the best values of \\(\kappa\\), \\(\theta\\), and \\(\sigma\\) so that the CIR model's theoretical yields are as close as possible to actual market yields.
+
+We use the Mean Squared Error (MSE) approach.
+
+\\[ MSE=\frac{1}{N}\sum\_{t=1}^{N} (R\_{\text{model}}-R\_{\text{market}})^2 \\]
+
+In simple words:
+
+- Compare the model's predicted yields with actual market yields.
+- Calculate the difference between them.
+- Square those differences.
+- Find the parameter values that minimise the total error.
+
+We use market yields across different maturities and dates in the training dataset.
+
+### **Parameter restrictions**
+
+We apply the following conditions:
+
+| Parameter            | Condition      | Meaning                                                     |
+| -------------------- | -------------- | ----------------------------------------------------------- |
+| Kappa (\\(\kappa\\)) | Greater than 0 | Interest rates should move towards their long-term average. |
+| Theta (\\(\theta\\)) | Greater than 0 | Long-term interest rate should be positive.                 |
+| Sigma (\\(\sigma\\)) | Greater than 0 | Interest rates should have positive volatility.             |
+
+**Feller Condition:**
+
+\\[ 2\kappa\theta>\sigma^2 \\]
+
+In simple words:
+
+- This condition helps ensure that the CIR short-rate process does not reach zero.
+- It maintains positive interest rates under the model's assumptions.
+
+## **3. Two-Stage Optimisation Pipeline**
+
+We use two optimisation methods, one after another.
+
+Stage 1
+
+**Differential Evolution (Global Search)**
+
+- Searches across a wide range of possible parameter values.
+- Helps avoid getting stuck in a poor local solution.
+- Finds a good starting point for the next stage.
+
+Stage 2
+
+**L-BFGS-B (Local Refinement)**
+
+- Starts with the parameters found in Stage 1.
+- Makes further adjustments to improve the results.
+- Tries to minimise the remaining error.
+
+**Final Output**
+
+Best calibrated CIR parameters:
+
+\\(\kappa,\theta,\sigma\\)
+
+## **4. Out-of-Sample Testing**
+
+After calibrating the CIR parameters using training data, we apply those parameters to the test dataset.
+
+- We use the calibrated parameters without recalibrating them on the test data.
+- We use only the **3-month (3M) yield** as the input.
+- The model then estimates yields for other maturities.
+- Finally, we compare the estimated yields with actual market yields.
+
+**Why is this important?**
+
+It helps us check whether the calibrated CIR model can reconstruct the yield curve using data it has not seen during calibration.
+
+## **Overall understanding as a Market Risk Analyst**
+
+The complete Phase C process is:
+
+1. Collect actual market yields across different maturities.
+2. Use the CIR mathematical formulas to calculate theoretical yields.
+3. Optimise kappa, theta and sigma to minimise the difference between theoretical and actual yields.
+4. Use Differential Evolution for global search.
+5. Use L-BFGS-B for further refinement.
+6. Apply the calibrated parameters to the test period using only the 3M yield.
+7. Compare model-generated yields with actual market yields.
+
+**Final takeaway:** Phase C aims to find realistic CIR parameters that best fit the historical market yield curve and then test whether the model can reconstruct the yield curve on unseen data.'''
+
+class AffineCIRPredictor:
+
+  def __inti__(self):
+    self.kappa: float = None
+    self.theta: float = None
+    self.sigma: float = None
+    self._opt_loss: float = None
+
+  @staticmethod
+  def theoretical_yield(r_t: np.ndarray, tau: float,
+                        kappa: float, theta: float,
+                        sigma: float) -> np.ndarray:
+
+      h = np.sqrt(kappa** 2 + 2.0 * sigma ** 2)   ### - h: Combines the effects of mean reversion and volatility into one mathematical value.
+      h_tau = h* tau
+
+      if h_tau > 500:
+        B_over_tau = 2.0 / ((kappa + h) *  tau)
+        ln_A_over_tau = (2.0* kappa* theta  / sigma ** 2) * (
+            np.log(2.0 * h / (kappa + h)) + (kappa - h)* tau / 2.0
+        ) /  tau
+      else:
+        exp_ht = np.exp(h_tau)
+        expm1 = exp_ht - 1.0
+        denom = 2.0 * h + (kappa + h) * expm1
+
+        B  = 2.0 * expm1 / denom
+        B_over_tau = B / tau
+
+        ln_A = (2.0* kappa * theta / sigma ** 2) * (
+            np.log(2.0 * h)
+            + (kappa + h) * tau / 2.0
+            -np.log(denom)
+        )
+
+        ln_A_over_tau = ln_A / tau
+
+
+      return -ln_A_over_tau  + B_over_tau * r_t
+
+
+  def _objective(self, params, r_t, maturities, actual):
+
+
+    kappa, theta, sigma = params
+
+    ### Condition
+
+    if kappa <= 0 or theta <= 0 or sigma <= 0:
+      return 1e12
+    if 2* kappa * theta <= sigma ** 2:
+      return 1e12
+
+    total_mse = 0.0
+    for tau in maturities:
+      try:
+        pred = self.theoretical_yield(r_t, tau, kappa, theta,sigma)
+        if np.any(~np.isfinite(pred)):
+          return 1e12
+        total_mse += np.mean((pred-actual[tau]) ** 2)
+      except Exception:
+        return 1e12
+    return total_mse
+
+  def calibrate(self, train_df: pd.DataFrame,      
+               target_maturities: list = None)  -> 'AffineCIRPredictor':
+      if target_maturities is None:
+        target_maturities = sorted(
+            [c for c in train_df.columns if c > 0.25])
+      r_t = train_df[0.25].values
+      actual = {tau: train_df[tau].values for tau in target_maturities}
+
+      bounds = [(0.001,  10.0),    #k
+                (0.001,  0.20),    #theta
+                (0.001,  0.50)]    # sigma
+
+
+      ### stage 1: Global Search
+
+      print("  [Stage 1] Differential Evolution (global search )  ...")
+
+      de = differential_evolution(
+          self._objective,
+          bounds = bounds,
+          args= (r_t, target_maturities, actual),
+          seed = 42,
+          maxiter=3000,       ### improving optimization in each sequence
+          tol=1e-14,
+          polish=False,      ### With polish=True, Differential Evolution would attempt additional local refinement.
+                             ### With polish=False, it skips that refinement because your code plans to perform local optimisation separately in Stage 2.
+          workers=1           ###  Controls parallel processing
+      )
+
+      ### Stage 2: Local Refinement
+
+      print("   [Stage 2] L-BFGS - B (Gradient refinement) ...")
+      result = minimize(
+          self._objective,
+          de.x,
+          args = (r_t, target_maturities, actual),
+          method='L-BFGS-B',
+          bounds=bounds,
+          options={'maxiter': 10000, 'ftol': 1e-15}
+      )
+
+      self.kappa, self.theta, self.sigma = result.x
+      self._opt_loss = result.fun
+
+
+      print(f" [Right] Converged : {result.success} |   "
+      f"Final Loss:  {result.fun:.2e}")
+
+      return self
+
+  ### Out-of-sample evaluation -------------------------------
+
+  def predict_and_evaluate(self, test_df: pd.DataFrame,
+                           test_3m_df: pd.DataFrame):
+    maturities = sorted([ c for c in test_df.columns if c > 0.25])
+    r_t = test_3m_df[0.25].values
+
+    y_true_all, y_pred_all = [], []
+    scores = {}
+
+    for tau in maturities:
+      actual = test_df[tau].values
+      predicted = self.theoretical_yield(
+          r_t, tau, self.kappa, self.theta, self.sigma)
+
+      y_true_all.extend(actual)
+      y_pred_all.extend(predicted)
+      scores[tau] = r2_score(actual, predicted)
+
+    overall = r2_score(y_true_all, y_pred_all)
+    return overall, scores, np.array(y_true_all), np.array(y_pred_all)
+
+
+
+### Calibration
+
+print("=" * 58)
+print(" PHASE C- CROSS-SECTIONL  CALIBRATION")
+print("=" * 58)
+
+predictor = AffineCIRPredictor()
+
+### focus caliration on maturities present in the test set 
+
+test_maturities = sorted([c for c in test_data.columns if c > 0.25])      
+
+### first c meaning = whatever output generate that store in test_maturities.  
+
+predictor.calibrate(train_data, target_maturities=test_maturities)
+
+feller_lhs = 2 * predictor.kappa * predictor.theta
+
+print(f"""
+
+_______________________________________________
+     CALIBRATED CIR PARAMETERS
+_______________________________________________
+
+     K   (Speed of reversion)  : {predictor.kappa:>12.6f}     ### > align output tot he right,  ### 12 = 12 spaces character,   ### .6f = 6 number after decimal. 
+     theta (long run mean)     : {predictor.theta:>12.6f}
+     sigma (volatility)        : {predictor.sigma:>12.6f}
+
+    feller: 2ktheta = {feller_lhs:.6f}  {'>' if feller_lhs > predictor.sigma**2 else '<'} variance = {predictor.sigma**2:.6f}   |
+    feller condition satisfied : {feller_lhs  >  predictor.sigma**2}
+
+""")
+
+
+### Phase C Out of Sample Evaluation 
+
+### Phase C  - Out of Sample Evaluation. 
+
+overall_r2, maturity_r2, y_true, y_pred = \
+predictor.predict_and_evaluate(test_data, test_3m_data)
+
+print("=" * 58)
+print("  OUT-OF-SAMPLE PREDICTION RESULTS")
+print("=" * 58)
+print(f"\n  ★  OVERALL R² = {overall_r2:.4f}  ★\n")
+
+for tau in sorted(maturity_r2):
+  score = maturity_r2[tau]
+  bar = "█" * int(score * 40) 
+  print(f"  tau = {tau:>5.2f}Y | R2  = {score:.4f} | {bar}")
+
+print()
+if overall_r2 > 0.85:
+  print(" TARGE ACHIEVED  - R2  > 0.85")
+else:
+  print(" Target not met  - R2  <= 0.85")
+print("=" * 58)        
+
+
+### Phase Prediction Visualization 
+
+test_mats = sorted([c for c in test_data.columns if c > 0.25])
+n_mats = len(test_mats)
+
+fig, axes = plt.subplots(2,2, figsize=(14,9), sharex=True)
+axes = axes.flatten()  ### converts a multi-dimensional array into a single-dimensional (1D) array   ###  flatten() converts the 2D axes array into a 1D array
+
+colours = ['#2c7fb8', '#d95f02', '#7570b3', '#1b9e77']
+
+
+for i, tau in enumerate(test_mats[:4]):
+  ax = axes[i]
+  actual = test_data[tau].values * 100
+  predicted = predictor.theoretical_yield(
+      test_3m_data[0.25].values, tau,
+      predictor.kappa, predictor.theta, predictor.sigma
+  ) * 100 
+
+  ax.plot(test_data.index, actual, color='black',
+          linewidth=1.4, label='Actual', alpha=0.9)
+  ax.plot(test_data.index, predicted, color=colours[i],
+          linewidth=1.4, linestyle='--', label='CIR Predicted', alpha=0.9)
+  ax.fill_between(test_data.index, actual, predicted,
+                  alpha=0.08, color = colours[i]) 
+
+  ax.set_title(f'τ = {tau}Y   (R² = {maturity_r2[tau]:.4f})',
+                 fontweight='bold')
+  ax.set_ylabel('Yield (%)')
+  ax.legend(fontsize=9, loc='best')
+  ax.grid(True, alpha=0.25)
+  ax.tick_params(axis='x', rotation=30) 
+  plt.suptitle('Out-of-Sample Yield Curve Reconstruction by Maturity',
+             fontweight='bold', fontsize=14, y=1.01)
+plt.tight_layout()
+plt.show()
+
+print("\n")
+
+# ── Scatter: Predicted vs Actual ──────────────────────────
+fig, ax = plt.subplots(figsize=(6, 6))
+ax.scatter(y_true * 100, y_pred * 100,
+           alpha=0.12, s=12, color='steelblue', edgecolors='none')
+
+lims = [min(y_true.min(), y_pred.min()) * 100 - 0.1,
+        max(y_true.max(), y_pred.max()) * 100 + 0.1]
+ax.plot(lims, lims, 'r--', linewidth=1.5, label='Perfect Prediction', alpha=0.8)
+
+ax.set_xlim(lims)
+ax.set_ylim(lims)
+ax.set_xlabel('Actual Yield (%)', fontsize=12)
+ax.set_ylabel('Predicted Yield (%)', fontsize=12)
+ax.set_title(f'Predicted vs. Actual  (Pooled R² = {overall_r2:.4f})',
+             fontweight='bold', fontsize=13)
+ax.legend(fontsize=11)
+ax.set_aspect('equal')
+ax.grid(True, alpha=0.25)
+plt.tight_layout()
+plt.show()
+
+
+
+'''    This is the explanation of scatter graph. 
+1. test_maturities – Stores selected maturity values greater than 0.25.
+
+2. c in list comprehension – First c adds selected values; second c checks each column value.
+
+3. predictor.calibrate() – Calls only the calibrate() method of the predictor object.
+
+4. predictor.kappa – Accesses the estimated Kappa parameter from the predictor object.
+
+5. :>12.6f – Right-aligns a number within 12 spaces and displays 6 decimal places.
+
+6. maturity_r2[tau] – Retrieves the R² score corresponding to a particular maturity.
+
+7. sharex=True – Makes all subplots share the same X-axis scale.
+
+8. axes.flatten() – Converts a 2D subplot array into a 1D array.
+
+9. lims – Defines the minimum and maximum boundaries for the graph.
+
+10. ax.plot(lims, lims, 'r--') – Draws the red dashed Perfect Prediction reference line.
+'''
